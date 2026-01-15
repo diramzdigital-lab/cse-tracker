@@ -1,0 +1,158 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <title>CSE Tracker</title>
+</head>
+<body class="bg-slate-950 text-slate-100">
+  <div class="max-w-5xl mx-auto p-4">
+    <h1 class="text-2xl font-bold">CSE Tracker</h1>
+    <p class="text-slate-300 mt-1">NAV • NIM • 10Y EPS CAGR • Current Price</p>
+
+    <div class="mt-4 grid md:grid-cols-3 gap-3">
+      <input id="search" class="md:col-span-2 px-3 py-2 rounded bg-slate-900 border border-slate-700"
+        placeholder="Search symbol or name (e.g., JKH, LOLC)" />
+      <button id="refresh" class="px-3 py-2 rounded bg-emerald-600 hover:bg-emerald-500 font-semibold">
+        Refresh Prices
+      </button>
+    </div>
+
+    <div class="mt-4 text-sm text-slate-300">
+      <span class="font-semibold">Status:</span> <span id="status">Loading…</span>
+    </div>
+
+    <div class="mt-4 overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead class="text-left text-slate-300">
+          <tr class="border-b border-slate-800">
+            <th class="py-2">Symbol</th>
+            <th>Name</th>
+            <th class="text-right">Price</th>
+            <th class="text-right">NAV</th>
+            <th class="text-right">NIM</th>
+            <th class="text-right">10Y EPS CAGR</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+  // TODO 1: paste your published Google Sheet CSV URL:
+  const SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vRt44TgPZYGfm-kW-23-mlQ3A0hjrhm7JLNT6QXh45yhEpUauY0EqfrmtcukHF9X_ciRhRREBoNz8tY/pub?gid=0&single=true&output=csv";
+
+  // TODO 2: your Cloudflare worker URL base (NO /price at end)
+  const PROXY_BASE = "https://cse-price-proxy.diramzdigital.workers.dev";
+
+  let all = [];
+  let view = [];
+
+  function parseCSV(text) {
+    const lines = text.trim().split(/\r?\n/);
+    const headers = lines[0].split(",").map(s => s.trim());
+    return lines.slice(1).map(line => {
+      const cols = line.split(",");
+      const obj = {};
+      headers.forEach((h, i) => obj[h] = (cols[i] ?? "").trim());
+      return obj;
+    });
+  }
+
+  function toNum(x) {
+    const n = Number(String(x).replace(/%/g,""));
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function fmt(n, digits=2) {
+    if (n === null || n === undefined) return "—";
+    return Number(n).toLocaleString(undefined, { maximumFractionDigits: digits });
+  }
+
+  function cagr(eps0, epsN, years) {
+    if (!(eps0 > 0 && epsN > 0)) return null;
+    return Math.pow(epsN / eps0, 1/years) - 1;
+  }
+
+  function render() {
+    const tbody = document.getElementById("rows");
+    tbody.innerHTML = "";
+    for (const r of view) {
+      const tr = document.createElement("tr");
+      tr.className = "border-b border-slate-900";
+      tr.innerHTML = `
+        <td class="py-2 font-mono">${r.symbol}</td>
+        <td>${r.name || ""}</td>
+        <td class="text-right">${fmt(r.price, 2)}</td>
+        <td class="text-right">${fmt(r.nav, 2)}</td>
+        <td class="text-right">${r.nim === null ? "—" : (r.nim*100).toFixed(2) + "%"}</td>
+        <td class="text-right">${r.epsCagr === null ? "—" : (r.epsCagr*100).toFixed(2) + "%"}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function loadFundamentals() {
+    document.getElementById("status").textContent = "Loading fundamentals…";
+    const res = await fetch(SHEET_CSV_URL);
+    const text = await res.text();
+    const rows = parseCSV(text);
+
+    all = rows.map(x => {
+      // Required sheet columns: symbol,name,nav,nim,eps_2015,eps_2025
+      const epsStart = toNum(x.eps_2015);
+      const epsEnd   = toNum(x.eps_2025);
+
+      return {
+        symbol: x.symbol,
+        name: x.name,
+        nav: toNum(x.nav),
+        nim: toNum(x.nim),
+        epsCagr: (epsStart !== null && epsEnd !== null) ? cagr(epsStart, epsEnd, 10) : null,
+        price: null
+      };
+    });
+
+    view = all;
+    render();
+    document.getElementById("status").textContent = "Fundamentals loaded.";
+  }
+
+  async function refreshPrices() {
+    document.getElementById("status").textContent = "Refreshing prices…";
+    await Promise.all(view.map(async (r) => {
+      try {
+        const res = await fetch(`${PROXY_BASE}/price?symbol=${encodeURIComponent(r.symbol)}`);
+        const data = await res.json();
+
+        // In your JSON screenshot, price is inside reqSymbolInfo.lastTradedPrice
+        const info = data.reqSymbolInfo || {};
+        r.price = info.lastTradedPrice ?? info.closingPrice ?? null;
+      } catch {
+        r.price = null;
+      }
+    }));
+    render();
+    document.getElementById("status").textContent = "Prices refreshed.";
+  }
+
+  document.getElementById("search").addEventListener("input", (e) => {
+    const q = e.target.value.toLowerCase().trim();
+    view = !q ? all : all.filter(r =>
+      (r.symbol || "").toLowerCase().includes(q) ||
+      (r.name || "").toLowerCase().includes(q)
+    );
+    render();
+  });
+
+  document.getElementById("refresh").addEventListener("click", refreshPrices);
+
+  (async function init() {
+    await loadFundamentals();
+    await refreshPrices();
+  })();
+</script>
+</body>
+</html>
